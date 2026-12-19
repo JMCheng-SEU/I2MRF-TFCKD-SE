@@ -1,12 +1,35 @@
 import torch
 from torch.nn import functional as F
-from torch import Tensor, nn
+from torch import nn
 from torch.nn.parameter import Parameter
 from torch.nn.modules.activation import MultiheadAttention
 from torch.nn.modules.dropout import Dropout
 from torch.nn.modules.linear import Linear
-from torch.nn.modules.rnn import LSTM, GRU
+from torch.nn.modules.rnn import GRU
 from torch.nn.modules.normalization import LayerNorm
+
+
+def _frame_norm(norm, x):
+    """Apply the original normalization to one frame at a time (Tables 5-6)."""
+    b, c, t, d = x.shape
+    frames = x.transpose(1, 2).reshape(b * t, c, 1, d)
+    return norm(frames).reshape(b, t, c, d).transpose(1, 2).contiguous()
+
+
+class FrameInstanceNorm2d(nn.InstanceNorm2d):
+    def forward(self, x):
+        return _frame_norm(super().forward, x)
+
+
+class FrameGroupNorm(nn.GroupNorm):
+    def forward(self, x):
+        return _frame_norm(super().forward, x)
+
+
+def _temporal_mask(x):
+    # Transformer rows run along frequency. Only temporal columns need masking.
+    frames = x.size(2)  # B,C,T,D
+    return torch.ones(frames, frames, device=x.device, dtype=torch.bool).triu(1)
 
 
 def _get_activation_fn(activation):
@@ -45,19 +68,17 @@ class TransformerEncoderLayer(nn.Module):
         super(TransformerEncoderLayer, self).__setstate__(state)
 
     def forward(self, src, src_mask=None, src_key_padding_mask=None):
-        # type: (Tensor, Optional[Tensor], Optional[Tensor]) -> Tensor
         r"""Pass the input through the encoder layer.
         Args:
-            src: the sequnce to the encoder layer (required).
+            src: the sequence to the encoder layer (required).
             src_mask: the mask for the src sequence (optional).
             src_key_padding_mask: the mask for the src keys per batch (optional).
         Shape:
             see the docs in Transformer class.
         """
         src_norm = self.norm3(src)
-        #src_norm = src
         src2 = self.self_attn(src_norm, src_norm, src_norm, attn_mask=src_mask,
-                              key_padding_mask=src_key_padding_mask)[0]
+                              key_padding_mask=src_key_padding_mask, need_weights=False)[0]
         src = src + self.dropout1(src2)
         src = self.norm1(src)
         self.gru.flatten_parameters()
@@ -69,16 +90,7 @@ class TransformerEncoderLayer(nn.Module):
         return src
 
 class AIA_Transformer_Res(nn.Module):
-    """
-    Adaptive time-frequency attention Transformer without interaction on maginitude path and complex path.
-    args:
-        input_size: int, dimension of the input feature. The input should have shape
-                    (batch, seq_len, input_size).
-        hidden_size: int, dimension of the hidden state.
-        output_size: int, dimension of the output size.
-        dropout: float, dropout ratio. Default is 0.
-        num_layers: int, number of stacked RNN layers. Default is 1.
-    """
+    """Teacher F-T stack with one exposed feature per block."""
 
     def __init__(self, input_size,output_size, dropout=0, num_layers=1):
         super(AIA_Transformer_Res, self).__init__()
@@ -101,8 +113,8 @@ class AIA_Transformer_Res(nn.Module):
         for i in range(num_layers):
             self.row_trans.append(TransformerEncoderLayer(d_model=input_size//2, nhead=4, dropout=dropout, bidirectional=True))
             self.col_trans.append(TransformerEncoderLayer(d_model=input_size//2, nhead=4, dropout=dropout, bidirectional=False))
-            self.row_norm.append(nn.GroupNorm(1, input_size//2, eps=1e-8))
-            self.col_norm.append(nn.GroupNorm(1, input_size//2, eps=1e-8))
+            self.row_norm.append(FrameGroupNorm(1, input_size//2, eps=1e-8))
+            self.col_norm.append(FrameGroupNorm(1, input_size//2, eps=1e-8))
 
         # output layer
         self.output = nn.Sequential(nn.PReLU(),
@@ -114,6 +126,7 @@ class AIA_Transformer_Res(nn.Module):
         b, c, dim2, dim1 = input.shape
         output_list = []
         output = self.input(input)
+        time_mask = _temporal_mask(output)
         for i in range(len(self.row_trans)):
             row_input = output.permute(3, 0, 2, 1).contiguous().view(dim1, b*dim2, -1)  # [F, B*T, c]
             row_output = self.row_trans[i](row_input)  # [F, B*T, c]
@@ -121,7 +134,7 @@ class AIA_Transformer_Res(nn.Module):
             row_output = self.row_norm[i](row_output)  # [B, C, T, F]
 
             col_input = output.permute(2, 0, 3, 1).contiguous().view(dim2, b*dim1, -1)
-            col_output = self.col_trans[i](col_input)
+            col_output = self.col_trans[i](col_input, src_mask=time_mask)
             col_output = col_output.view(dim2, b, dim1, -1).permute(1, 3, 0, 2).contiguous()
             col_output = self.col_norm[i](col_output)
             output = output + self.k1*row_output + self.k2*col_output
@@ -138,13 +151,13 @@ class DenseEncoder_Res(nn.Module):
         super(DenseEncoder_Res, self).__init__()
         self.conv_1 = nn.Sequential(
             nn.Conv2d(in_channel, channels, (1, 3), (1, 2), padding=(0, 1)),
-            nn.InstanceNorm2d(channels, affine=True),
+            FrameInstanceNorm2d(channels, affine=True),
             nn.PReLU(channels),
         )
 
         self.conv_2 = nn.Sequential(
             nn.Conv2d(channels, channels, (1, 3), (1, 2), padding=(0, 0)),
-            nn.InstanceNorm2d(channels, affine=True),
+            FrameInstanceNorm2d(channels, affine=True),
             nn.PReLU(channels),
         )
 
@@ -166,13 +179,11 @@ class ComplexDecoder_Res_new(nn.Module):
     def __init__(self, num_channel=64):
         super(ComplexDecoder_Res_new, self).__init__()
 
-        # self.sub_pixel = SPConvTranspose2d(num_channel, num_channel//2, (1, 3), 2)
-
         self.dense_block = DilatedDenseNet(depth=4, in_channels=num_channel)
 
         self.Trans_conv_1 = nn.Sequential(
             nn.ConvTranspose2d(in_channels=num_channel, out_channels=num_channel, kernel_size=(1, 3), stride=(1, 2)),
-            nn.InstanceNorm2d(num_channel, affine=True),
+            FrameInstanceNorm2d(num_channel, affine=True),
             nn.PReLU(num_channel),
         )
 
@@ -203,7 +214,6 @@ class DilatedDenseNet(nn.Module):
         super(DilatedDenseNet, self).__init__()
         self.depth = depth
         self.in_channels = in_channels
-        self.pad = nn.ConstantPad2d((1, 1, 1, 0), value=0.0)
         self.twidth = 2
         self.kernel_size = (self.twidth, 3)
         for i in range(self.depth):
@@ -227,7 +237,7 @@ class DilatedDenseNet(nn.Module):
             setattr(
                 self,
                 "norm{}".format(i + 1),
-                nn.InstanceNorm2d(in_channels, affine=True),
+                FrameInstanceNorm2d(in_channels, affine=True),
             )
             setattr(self, "prelu{}".format(i + 1), nn.PReLU(self.in_channels))
 
@@ -242,16 +252,7 @@ class DilatedDenseNet(nn.Module):
         return out
 
 class AIA_Transformer_onelayer(nn.Module):
-    """
-    Adaptive time-frequency attention Transformer without interaction on maginitude path and complex path.
-    args:
-        input_size: int, dimension of the input feature. The input should have shape
-                    (batch, seq_len, input_size).
-        hidden_size: int, dimension of the hidden state.
-        output_size: int, dimension of the output size.
-        dropout: float, dropout ratio. Default is 0.
-        num_layers: int, number of stacked RNN layers. Default is 1.
-    """
+    """Student F-T block with a causal temporal path."""
 
     def __init__(self, input_size,output_size, dropout=0):
         super(AIA_Transformer_onelayer, self).__init__()
@@ -269,8 +270,8 @@ class AIA_Transformer_onelayer(nn.Module):
         # dual-path RNN
         self.row_trans = TransformerEncoderLayer(d_model=input_size//2, nhead=4, dropout=dropout, bidirectional=True)
         self.col_trans = TransformerEncoderLayer(d_model=input_size//2, nhead=4, dropout=dropout, bidirectional=False)
-        self.row_norm = nn.GroupNorm(1, input_size//2, eps=1e-8)
-        self.col_norm = nn.GroupNorm(1, input_size//2, eps=1e-8)
+        self.row_norm = FrameGroupNorm(1, input_size//2, eps=1e-8)
+        self.col_norm = FrameGroupNorm(1, input_size//2, eps=1e-8)
 
 
         # output layer
@@ -290,7 +291,7 @@ class AIA_Transformer_onelayer(nn.Module):
         row_output = self.row_norm(row_output)  # [B, C, T, F]
 
         col_input = output.permute(2, 0, 3, 1).contiguous().view(dim2, b*dim1, -1)
-        col_output = self.col_trans(col_input)
+        col_output = self.col_trans(col_input, src_mask=_temporal_mask(output))
         col_output = col_output.view(dim2, b, dim1, -1).permute(1, 3, 0, 2).contiguous()
         col_output = self.col_norm(col_output)
         output_single = output + self.k1*row_output + self.k2*col_output
@@ -300,113 +301,52 @@ class AIA_Transformer_onelayer(nn.Module):
 
         return output_i
 
+def _apply_mask(spec, mask):
+    """Enhance the reference microphone (first real/imaginary pair)."""
+    real, imag = spec[:, 0], spec[:, 1]
+    # Equivalent to adding phases and applying tanh to the mask magnitude.
+    # Avoid atan2 and its undefined derivative at a zero complex mask.
+    magnitude = mask.norm(dim=1)
+    gain = torch.tanh(magnitude) / magnitude.clamp_min(1e-8)
+    gain = torch.where(magnitude == 0, torch.ones_like(gain), gain)
+    mr, mi = mask[:, 0] * gain, mask[:, 1] * gain
+    return real * mr - imag * mi, real * mi + imag * mr
+
+
 class DPDCRN_Tea(nn.Module):
-    def __init__(self):
+    """Table 1 teacher. Use in_channels=16 for eight complex microphones."""
+
+    def __init__(self, in_channels=2):
         super().__init__()
-
-        self.dense_encoder = DenseEncoder_Res(in_channel=2, channels=128)
-
+        self.dense_encoder = DenseEncoder_Res(in_channel=in_channels, channels=128)
         self.dual_trans = AIA_Transformer_Res(128, 128, num_layers=4)
-
         self.complex_decoder = ComplexDecoder_Res_new(num_channel=128)
 
-
-    def forward(
-        self, spec
-    ):
-
-        # spec: [B, 2, T, Fc]
-        b, c, t, f = spec.shape
-
-        out_1, enc_list = self.dense_encoder(spec)
-
-        x_last, mid_out_list = self.dual_trans(out_1) #BCTF, #BCTFG
-
-
-        complex_out, dec_list = self.complex_decoder(x_last)
-
-
-        mask_real = complex_out[:, 0, :, :]
-        mask_imag = complex_out[:, 1, :, :]
-
-        noisy_real = spec[:, 0, :, :]
-        noisy_imag = spec[:, 1, :, :]
-
-
-        spec_mags = torch.sqrt(noisy_real ** 2 + noisy_imag ** 2 + 1e-8)
-        spec_phase = torch.atan2(noisy_imag, noisy_real)
-
-        mask_mags = (mask_real ** 2 + mask_imag ** 2) ** 0.5
-        real_phase = mask_real / (mask_mags + 1e-8)
-        imag_phase = mask_imag / (mask_mags + 1e-8)
-        mask_phase = torch.atan2(
-            imag_phase,
-            real_phase
-        )
-        mask_mags = torch.tanh(mask_mags)
-        est_mags = mask_mags * spec_mags
-        est_phase = spec_phase + mask_phase
-        enh_real = est_mags * torch.cos(est_phase)
-        enh_imag = est_mags * torch.sin(est_phase)
-
-
-        return enh_real, enh_imag, mid_out_list, enc_list, dec_list
+    def forward(self, spec):
+        features, enc_list = self.dense_encoder(spec)
+        last, mid_out_list = self.dual_trans(features)
+        mask, dec_list = self.complex_decoder(last)
+        real, imag = _apply_mask(spec, mask)
+        return real, imag, mid_out_list, enc_list, dec_list
 
 
 class DPDCRN_Stu_M(nn.Module):
-    def __init__(self):
+    """Table 1 student. The inference graph contains no distillation modules."""
+
+    def __init__(self, in_channels=2):
         super().__init__()
-
-
-        self.dense_encoder = DenseEncoder_Res(in_channel=2, channels=64)
-
+        self.dense_encoder = DenseEncoder_Res(in_channel=in_channels, channels=64)
         self.dual_trans = AIA_Transformer_onelayer(64, 64)
-
         self.complex_decoder = ComplexDecoder_Res_new(num_channel=64)
 
+    def forward(self, spec):
+        features, enc_list = self.dense_encoder(spec)
+        mid = self.dual_trans(features)
+        mask, dec_list = self.complex_decoder(mid)
+        real, imag = _apply_mask(spec, mask)
+        return real, imag, mid, enc_list, dec_list
 
-    def forward(
-        self, spec
-    ):
-
-        # spec: [B, 2, T, Fc]
-        b, c, t, f = spec.shape
-
-        out_1, enc_list = self.dense_encoder(spec)
-
-        x_last = self.dual_trans(out_1) #BCTF, #BCTFG
-
-        complex_out, dec_list = self.complex_decoder(x_last)
-        # mask_out = convT5_out[:, :, :, :-2]
-
-        mask_real = complex_out[:, 0, :, :]
-        mask_imag = complex_out[:, 1, :, :]
-
-        noisy_real = spec[:, 0, :, :]
-        noisy_imag = spec[:, 1, :, :]
-
-        spec_mags = torch.sqrt(noisy_real ** 2 + noisy_imag ** 2 + 1e-8)
-        spec_phase = torch.atan2(noisy_imag, noisy_real)
-
-        mask_mags = (mask_real ** 2 + mask_imag ** 2) ** 0.5
-        real_phase = mask_real / (mask_mags + 1e-8)
-        imag_phase = mask_imag / (mask_mags + 1e-8)
-        mask_phase = torch.atan2(
-            imag_phase,
-            real_phase
-        )
-        mask_mags = torch.tanh(mask_mags)
-        est_mags = mask_mags * spec_mags
-        est_phase = spec_phase + mask_phase
-        enh_real = est_mags * torch.cos(est_phase)
-        enh_imag = est_mags * torch.sin(est_phase)
-
-
-        return enh_real, enh_imag, x_last, enc_list, dec_list
 
 if __name__ == '__main__':
-
-    input_tensor = torch.randn(1, 2, 100, 257)
     model = DPDCRN_Stu_M()
-    enh_real, enh_imag, mid_list, enc_list, dec_list = model(input_tensor)
-    print(enh_real.shape)
+    print(model(torch.randn(1, 2, 100, 257))[0].shape)
